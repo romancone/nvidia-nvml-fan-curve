@@ -1,0 +1,6 @@
+---
+- name: Configure NVIDIA GPU fan curves
+  hosts: nvidia_fan_hosts
+  gather_facts: false
+  roles:
+    - nvidia_fan_curve

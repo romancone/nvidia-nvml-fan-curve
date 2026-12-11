@@ -1,0 +1,22 @@
+[Unit]
+Description=NVIDIA NVML temperature-based fan control
+After=systemd-modules-load.service nvidia-persistenced.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/nvidia-nvml-fan-curve --check
+ExecStart=/usr/local/sbin/nvidia-nvml-fan-curve
+ExecStopPost=/usr/local/sbin/nvidia-nvml-fan-curve --auto
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target

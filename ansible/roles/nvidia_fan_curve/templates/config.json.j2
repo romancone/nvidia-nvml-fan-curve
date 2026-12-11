@@ -1,0 +1,8 @@
+{{ {
+  'gpu_uuids': nvidia_fan_curve_gpu_uuids,
+  'curve': nvidia_fan_curve_points,
+  'poll_seconds': nvidia_fan_curve_poll_seconds,
+  'hysteresis_c': nvidia_fan_curve_hysteresis_c,
+  'decrease_delay_seconds': nvidia_fan_curve_decrease_delay_seconds,
+  'reassert_seconds': nvidia_fan_curve_reassert_seconds
+} | to_nice_json }}

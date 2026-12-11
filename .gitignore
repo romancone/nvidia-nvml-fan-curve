@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+ansible/inventory/hosts
+ansible/inventory/host_vars/

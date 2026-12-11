@@ -1,0 +1,61 @@
+---
+- name: Require explicit GPU selection
+  ansible.builtin.assert:
+    that:
+      - nvidia_fan_curve_gpu_uuids | length > 0
+    fail_msg: Set nvidia_fan_curve_gpu_uuids in inventory before deploying.
+
+- name: Install Python runtime
+  ansible.builtin.apt:
+    name: python3
+    state: present
+  become: true
+
+- name: Install NVML fan controller
+  ansible.builtin.copy:
+    src: nvidia-nvml-fan-curve
+    dest: /usr/local/sbin/nvidia-nvml-fan-curve
+    owner: root
+    group: root
+    mode: '0755'
+    backup: true
+  become: true
+  register: nvidia_fan_curve_controller
+  notify: Restart NVIDIA fan curve
+
+- name: Write and validate fan configuration
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /etc/nvidia-nvml-fan-curve.json
+    owner: root
+    group: root
+    mode: '0644'
+    backup: true
+    validate: /usr/local/sbin/nvidia-nvml-fan-curve --check --config %s
+  become: true
+  when: not ansible_check_mode or not nvidia_fan_curve_controller.changed
+  notify: Restart NVIDIA fan curve
+
+- name: Install fan control unit
+  ansible.builtin.template:
+    src: fan-curve.service.j2
+    dest: /etc/systemd/system/nvidia-nvml-fan-curve.service
+    owner: root
+    group: root
+    mode: '0644'
+    backup: true
+  become: true
+  register: nvidia_fan_curve_unit
+  notify: Restart NVIDIA fan curve
+
+- name: Apply fan controller changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start fan controller
+  ansible.builtin.systemd_service:
+    name: nvidia-nvml-fan-curve.service
+    enabled: true
+    state: started
+    daemon_reload: '{{ nvidia_fan_curve_unit.changed }}'
+  become: true
+  when: not ansible_check_mode

@@ -1,0 +1,4 @@
+---
+# Copy to inventory/host_vars/gpu-host.yml and select your GPU UUID.
+nvidia_fan_curve_gpu_uuids:
+  - GPU-00000000-0000-0000-0000-000000000000

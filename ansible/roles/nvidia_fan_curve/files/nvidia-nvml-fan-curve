@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Temperature-driven NVIDIA fan control using the system NVML library."""
+import argparse
+import ctypes
+import fcntl
+import json
+import logging
+import math
+import signal
+import threading
+import time
+import uuid
+from pathlib import Path
+
+
+def load_config(path):
+    config = json.loads(Path(path).read_text())
+    devices = config["gpu_uuids"]
+    if not isinstance(devices, list) or not devices or len(set(devices)) != len(devices):
+        raise ValueError("gpu_uuids must be a nonempty list of unique GPU UUIDs")
+    for value in devices:
+        if not isinstance(value, str) or not value.startswith("GPU-"):
+            raise ValueError("GPU identifiers must start with GPU-")
+        uuid.UUID(value[4:])
+    points = config["curve"]
+    if not isinstance(points, list) or len(points) < 2:
+        raise ValueError("curve must contain at least two [temperature, percent] points")
+    previous = (-math.inf, 0)
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError("curve points must be [temperature, percent]")
+        temp, speed = point
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in point):
+            raise ValueError("curve values must be finite numbers")
+        if not -20 <= temp <= 110 or not 1 <= speed <= 100:
+            raise ValueError("curve temperature or speed is outside its supported range")
+        if temp <= previous[0] or speed < previous[1]:
+            raise ValueError("curve temperatures must increase and speeds must not decrease")
+        previous = point
+    if points[-1][1] != 100:
+        raise ValueError("the final curve point must request 100 percent")
+    for name, default, low, high in [
+        ("poll_seconds", 2, 0.5, 60),
+        ("hysteresis_c", 3, 0, 15),
+        ("decrease_delay_seconds", 30, 0, 300),
+        ("reassert_seconds", 30, 1, 300),
+    ]:
+        value = config.setdefault(name, default)
+        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}")
+    return config
+
+
+def curve_speed(points, temperature):
+    if temperature <= points[0][0]:
+        return math.ceil(points[0][1])
+    for (low_temp, low_speed), (high_temp, high_speed) in zip(points, points[1:]):
+        if temperature <= high_temp:
+            fraction = (temperature - low_temp) / (high_temp - low_temp)
+            return math.ceil(low_speed + fraction * (high_speed - low_speed))
+    return 100
+
+
+class NVML:
+    def __init__(self):
+        self.lib = ctypes.CDLL("libnvidia-ml.so.1")
+        pointer = ctypes.c_void_p
+        uint = ctypes.c_uint
+        output = ctypes.POINTER(uint)
+        signatures = {
+            "nvmlInit_v2": [],
+            "nvmlShutdown": [],
+            "nvmlDeviceGetHandleByUUID": [ctypes.c_char_p, ctypes.POINTER(pointer)],
+            "nvmlDeviceGetNumFans": [pointer, output],
+            "nvmlDeviceGetMinMaxFanSpeed": [pointer, output, output],
+            "nvmlDeviceGetTemperature": [pointer, uint, output],
+            "nvmlDeviceSetFanSpeed_v2": [pointer, uint, uint],
+            "nvmlDeviceSetDefaultFanSpeed_v2": [pointer, uint],
+        }
+        for name, args in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes = args
+            function.restype = ctypes.c_int
+        self.lib.nvmlErrorString.argtypes = [ctypes.c_int]
+        self.lib.nvmlErrorString.restype = ctypes.c_char_p
+        self.call("nvmlInit_v2")
+
+    def call(self, name, *args):
+        result = getattr(self.lib, name)(*args)
+        if result:
+            message = self.lib.nvmlErrorString(result).decode()
+            raise RuntimeError(f"{name}: {message}")
+
+    def device(self, identifier):
+        handle, count = ctypes.c_void_p(), ctypes.c_uint()
+        self.call("nvmlDeviceGetHandleByUUID", identifier.encode(), ctypes.byref(handle))
+        self.call("nvmlDeviceGetNumFans", handle, ctypes.byref(count))
+        if not count.value:
+            raise RuntimeError(f"{identifier} has no controllable fans")
+        return handle, count.value
+
+    def limits(self, handle):
+        low, high = ctypes.c_uint(), ctypes.c_uint()
+        self.call("nvmlDeviceGetMinMaxFanSpeed", handle, ctypes.byref(low), ctypes.byref(high))
+        return low.value, high.value
+
+    def temperature(self, handle):
+        value = ctypes.c_uint()
+        self.call("nvmlDeviceGetTemperature", handle, 0, ctypes.byref(value))
+        return value.value
+
+    def set_speed(self, handle, fan, speed):
+        self.call("nvmlDeviceSetFanSpeed_v2", handle, fan, speed)
+
+    def restore(self, handle, fan):
+        self.call("nvmlDeviceSetDefaultFanSpeed_v2", handle, fan)
+
+    def close(self):
+        self.call("nvmlShutdown")
+
+
+def restore_devices(nvml, devices):
+    failures = []
+    for identifier, handle, count in devices:
+        for fan in range(count):
+            try:
+                nvml.restore(handle, fan)
+            except RuntimeError as error:
+                logging.error("gpu=%s fan=%s restore_failed=%s", identifier, fan, error)
+                failures.append(str(error))
+    if failures:
+        raise RuntimeError("could not restore automatic control on all selected fans")
+
+
+def restore_configured(nvml, config):
+    devices = []
+    failures = []
+    for identifier in config["gpu_uuids"]:
+        try:
+            handle, count = nvml.device(identifier)
+            devices.append((identifier, handle, count))
+        except RuntimeError as error:
+            logging.error("gpu=%s lookup_failed=%s", identifier, error)
+            failures.append(str(error))
+    restore_devices(nvml, devices)
+    if failures:
+        raise RuntimeError("could not find all selected GPUs for automatic control")
+
+
+def run_controller(nvml, config, stop):
+    devices = []
+    # Validate every selected GPU before entering manual control.
+    for identifier in config["gpu_uuids"]:
+        handle, count = nvml.device(identifier)
+        low, high = nvml.limits(handle)
+        if math.ceil(config["curve"][0][1]) < low or high < 100:
+            raise ValueError(f"{identifier}: curve exceeds device fan limits {low}-{high}")
+        devices.append((identifier, handle, count))
+    states = {identifier: {"speed": None, "pending": None, "written": 0} for identifier, _, _ in devices}
+    try:
+        while not stop.is_set():
+            for identifier, handle, count in devices:
+                temperature = nvml.temperature(handle)
+                now = time.monotonic()
+                state = states[identifier]
+                speed = curve_speed(config["curve"], temperature)
+                if state["speed"] is not None and speed < state["speed"]:
+                    speed = min(state["speed"], curve_speed(
+                        config["curve"], temperature + config["hysteresis_c"]))
+                    if speed < state["speed"]:
+                        if state["pending"] is None:
+                            state["pending"] = now
+                        if now - state["pending"] < config["decrease_delay_seconds"]:
+                            speed = state["speed"]
+                    else:
+                        state["pending"] = None
+                else:
+                    state["pending"] = None
+                if speed != state["speed"] or now - state["written"] >= config["reassert_seconds"]:
+                    for fan in range(count):
+                        nvml.set_speed(handle, fan, speed)
+                    logging.info("gpu=%s temperature_c=%s fan_percent=%s", identifier, temperature, speed)
+                    state.update(speed=speed, written=now)
+            stop.wait(config["poll_seconds"])
+    finally:
+        restore_devices(nvml, devices)
+        logging.info("automatic fan control restored")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="/etc/nvidia-nvml-fan-curve.json")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate configuration without loading NVML")
+    mode.add_argument("--auto", action="store_true", help="restore automatic control and exit")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        config = load_config(args.config)
+        if args.check:
+            return 0
+        # The controller and recovery command share a lock.
+        with open("/run/nvidia-nvml-fan-curve.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stop = threading.Event()
+            signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            signal.signal(signal.SIGINT, lambda *_: stop.set())
+            nvml = NVML()
+            try:
+                if args.auto:
+                    restore_configured(nvml, config)
+                else:
+                    run_controller(nvml, config, stop)
+            finally:
+                nvml.close()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        logging.error("%s", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

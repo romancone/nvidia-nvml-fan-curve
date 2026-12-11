@@ -1,0 +1,2 @@
+[nvidia_fan_hosts]
+gpu-host ansible_host=192.0.2.10 ansible_user=operator
