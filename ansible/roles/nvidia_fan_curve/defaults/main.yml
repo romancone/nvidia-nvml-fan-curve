@@ -1,13 +1,17 @@
 ---
 nvidia_fan_curve_gpu_uuids: []
 nvidia_fan_curve_points:
-  - [40, 35]
-  - [50, 45]
-  - [60, 60]
-  - [70, 75]
-  - [80, 80]
-  - [85, 85]
-  - [90, 100]
+  - [40, 30]
+  - [50, 35]
+  - [60, 40]
+  - [70, 50]
+  - [80, 60]
+  - [84, 65]
+  - [86, 70]
+  - [88, 75]
+  - [90, 80]
+  - [92, 90]
+  - [94, 100]
 nvidia_fan_curve_poll_seconds: 2
 nvidia_fan_curve_hysteresis_c: 3
 nvidia_fan_curve_decrease_delay_seconds: 30

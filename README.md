@@ -2,7 +2,8 @@
 
 Temperature-based NVIDIA GPU fan control for Linux and a reusable Ansible role
 in [ansible/roles/nvidia_fan_curve](ansible/roles/nvidia_fan_curve).
-Uses Python 3 and the NVIDIA driver's NVML shared library.
+Written from scratch, the controller uses Python 3 and the NVIDIA driver's
+NVML shared library.
 
 GPU selection is explicit by UUID. The controller applies a linearly interpolated
 curve to every reported fan on each selected GPU. Higher demand applies immediately.
@@ -13,21 +14,41 @@ to two seconds, with a write reassertion every 30 seconds.
 
 | GPU temperature | Requested fan speed |
 | --- | --- |
-| ≤40 °C | 35% |
-| 50 °C | 45% |
-| 60 °C | 60% |
-| 70 °C | 75% |
-| 80 °C | 80% |
-| 85 °C | 85% |
-| ≥90 °C | 100% |
+| ≤40 °C | 30% |
+| 50 °C | 35% |
+| 60 °C | 40% |
+| 70 °C | 50% |
+| 80 °C | 60% |
+| 84 °C | 65% |
+| 86 °C | 70% |
+| 88 °C | 75% |
+| 90 °C | 80% |
+| 92 °C | 90% |
+| ≥94 °C | 100% |
 
-This starting curve needs validation against the actual cooling system.
-Reaching 100% cannot guarantee a temperature ceiling.
+### Test setup and noise
 
-The API was tested manually on an RTX PRO 6000 Blackwell Max-Q with driver
-615.71.10. Fixed 85% reduced core temperature from 85 °C to 77–79 °C at
-approximately 300 W and 100% utilization. The controller and Ansible role
-have local automated validation. Deployment and full-load validation are pending.
+The curve was tested with an RTX PRO 6000 Blackwell Max-Q in a compact
+ASUS Prime AP201 case. The build used one exhaust fan and one bottom intake fan
+directly below the GPU blower. The perforated panels help air move through the
+compact enclosure.
+
+At roughly 300 W under sustained GPU load, the median GPU temperature was 82 °C.
+The controller logged a peak of 85 °C and requested at most 68% fan speed.
+At idle, the GPU settled around 40 °C at about 31% fan speed.
+
+On this build, 60% was still quiet, 65% was clearly audible, and 75% was loud
+but tolerable. At 100%, the blower was extremely loud. These are subjective
+observations.
+
+### Why these points
+
+The curve keeps fan speed low at idle and reaches the quiet 60% point at
+80 °C. Above 80 °C it adds airflow in small steps: 65% at 84 °C, 70% at 86 °C
+and 75% at 88 °C. This keeps noise down during sustained load while letting the
+GPU run in the low 80s. The 90–94 °C points ramp up faster, from 80% to 100%.
+The GPU stayed below that range in this test. Validate the curve with your
+own enclosure and airflow.
 
 ## Manual configuration and operation
 
@@ -39,7 +60,7 @@ Create /etc/nvidia-nvml-fan-curve.json using your GPU UUID from nvidia-smi -L.
 ```json
 {
   "gpu_uuids": ["GPU-00000000-0000-0000-0000-000000000000"],
-  "curve": [[40, 35], [50, 45], [60, 60], [70, 75], [80, 80], [85, 85], [90, 100]],
+  "curve": [[40, 30], [50, 35], [60, 40], [70, 50], [80, 60], [84, 65], [86, 70], [88, 75], [90, 80], [92, 90], [94, 100]],
   "poll_seconds": 2,
   "hysteresis_c": 3,
   "decrease_delay_seconds": 30,
@@ -120,12 +141,7 @@ cd ansible
 ansible-playbook fans.yml --diff --syntax-check -i inventory/hosts.example
 ```
 
-## Credits
+## NVML reference
 
-Inspired by [jjziets/GPU_FAN_OC_Manager](https://github.com/jjziets/GPU_FAN_OC_Manager),
-reviewed at [f45a67d](https://github.com/jjziets/GPU_FAN_OC_Manager/tree/f45a67da032a0e5f6d0a442b12fb89a97426923a).
-This implementation was written from scratch.
-Repository and role organization follows
-[romancone/supermicro-ipmi-fan-curve](https://github.com/romancone/supermicro-ipmi-fan-curve).
 NVIDIA documents the fan control and automatic recovery calls in the
 [NVML API](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceCommands.html).
